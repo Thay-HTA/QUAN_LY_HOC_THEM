@@ -216,6 +216,7 @@ let state = {
   saving: false,
   missingModal: null,     // {lop, monthLabel, thieuList, hocPhiThang} đang hiển thị, hoặc null
   attendanceModal: null,  // {sessionId, ngay, noiDung} đang điểm danh, hoặc null
+  photoModal: null,       // {sessionId, ngay, noiDung} đang xem/thêm ảnh bài giảng, hoặc null
   // ---- Cổng phụ huynh ----
   phLop: null,             // lớp của học sinh đang xem
   phStudentName: null,     // tên học sinh (khoá nội bộ dùng để tra cứu finance/attendance)
@@ -241,6 +242,44 @@ async function safeGet(key, shared){
 // Đọc nhiều key trong 1 lần gọi HTTP (dùng cho admin tải dữ liệu 12 lớp) — nhanh hơn nhiều so với gọi từng key.
 // Nếu backend Apps Script chưa được deploy bản hỗ trợ 'getMulti', tự động rơi về gọi từng key riêng lẻ
 // (chậm hơn nhưng vẫn hoạt động, tránh tình trạng tổng hợp trống trơn không rõ lý do).
+// Nén ảnh trên trình duyệt trước khi upload (giảm dung lượng, tải nhanh hơn).
+// maxDim: kích thước cạnh dài nhất tối đa (px). quality: chất lượng JPEG 0-1.
+function compressImageFile(file, maxDim, quality){
+  return new Promise((resolve, reject)=>{
+    const reader = new FileReader();
+    reader.onload = (e)=>{
+      const img = new Image();
+      img.onload = ()=>{
+        let w = img.width, h = img.height;
+        if(w > h){ if(w > maxDim){ h = Math.round(h*maxDim/w); w = maxDim; } }
+        else { if(h > maxDim){ w = Math.round(w*maxDim/h); h = maxDim; } }
+        const canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = ()=>reject(new Error('Không đọc được ảnh'));
+      img.src = e.target.result;
+    };
+    reader.onerror = ()=>reject(new Error('Không đọc được file'));
+    reader.readAsDataURL(file);
+  });
+}
+// Upload 1 ảnh (dataURL) lên Google Drive qua Apps Script, trả về link ảnh hoặc null nếu lỗi.
+async function uploadImageToServer(dataUrl, filename){
+  try{
+    const res = await fetch(APPS_SCRIPT_URL, {
+      method:'POST',
+      headers:{'Content-Type':'text/plain;charset=utf-8'},
+      body: JSON.stringify({action:'uploadImage', dataUrl, filename})
+    });
+    const data = await res.json();
+    if(data.ok) return data.url;
+    console.error('Upload ảnh thất bại:', data.error);
+    return null;
+  }catch(e){ console.error('Upload ảnh lỗi:', e); return null; }
+}
+
 async function safeGetMulti(keys){
   try{
     const res = await fetch(APPS_SCRIPT_URL + '?action=getMulti&keys=' + encodeURIComponent(keys.join(',')));
@@ -284,7 +323,7 @@ async function safeSet(key, value, shared, maxRetries=1){
 
 function defaultConfig(){
   const classes = {};
-  CLASS_CODES.forEach(c => classes[c] = {password:'', giaTienBuoi:0, students:[], truongNhomName:'', truongNhomPhone:''});
+  CLASS_CODES.forEach(c => classes[c] = {password:'', giaTienBuoi:0, students:[], truongNhomName:'', truongNhomPhone:'', truongNhomAvatar:''});
   return {classes, adminPassword:'admin123', teacherPhone:'0987.354.781'};
 }
 
@@ -296,7 +335,8 @@ async function loadConfig(){
   }
   if(!cfg) cfg = defaultConfig(); // Không ghi lại storage ở bước tải trang, chỉ tạo mặc định trong bộ nhớ.
   CLASS_CODES.forEach(c=>{
-    if(!cfg.classes[c]) cfg.classes[c] = {password:'', giaTienBuoi:0, students:[], truongNhomName:'', truongNhomPhone:''};
+    if(!cfg.classes[c]) cfg.classes[c] = {password:'', giaTienBuoi:0, students:[], truongNhomName:'', truongNhomPhone:'', truongNhomAvatar:''};
+    if(cfg.classes[c].truongNhomAvatar===undefined) cfg.classes[c].truongNhomAvatar = '';
     cfg.classes[c].students = normalizeStudents(cfg.classes[c].students||[], c);
   });
   return cfg;
@@ -323,6 +363,14 @@ function normalizeStudents(list, lop){
 async function saveConfig(cfg){
   state.config = cfg;
   return await safeSet('config', JSON.stringify(cfg), true, 3);
+}
+// Dùng khi trưởng nhóm sửa cấu hình lớp mình (avatar, thêm/bớt bạn) — đọc lại config mới nhất
+// từ server trước khi ghi, để tránh ghi đè mất thay đổi của trưởng nhóm lớp khác/admin vừa lưu.
+async function updateClassConfig(lop, mutatorFn){
+  const fresh = await loadConfig();
+  mutatorFn(fresh.classes[lop]);
+  state.config = fresh;
+  await saveConfig(fresh);
 }
 
 // Đọc dữ liệu (buổi học + tài chính + điểm danh + điểm khảo sát) của 1 lớp.
@@ -616,14 +664,21 @@ ROUTES.phuhuynh = function(){
   } else {
     const bwrap = el('div',{class:'table-wrap'});
     const btable = el('table',{class:'summary-table'});
-    btable.appendChild(el('tr',{},[el('th',{},'STT'),el('th',{},'Ngày học'),el('th',{},'Nội dung'),el('th',{},'Tình trạng')]));
+    btable.appendChild(el('tr',{},[el('th',{},'STT'),el('th',{},'Ngày học'),el('th',{},'Nội dung'),el('th',{},'Tình trạng'),el('th',{},'Tài liệu')]));
     sessRows.forEach((r,i)=>{
       const nghiBuoiNay = (attendance[r.id]||[]).includes(name);
+      const tailieu = [];
+      if(r.link) tailieu.push(el('div',{},[el('a',{href:r.link,target:'_blank'},'🔗 Link tài liệu')]));
+      if(r.anh && r.anh.length>0){
+        r.anh.forEach((url,idx)=> tailieu.push(el('div',{},[el('a',{href:url,target:'_blank'},'📷 Ảnh bài giảng '+(idx+1))])));
+      }
+      if(tailieu.length===0) tailieu.push('—');
       btable.appendChild(el('tr',{},[
         el('td',{},String(i+1)),
         el('td',{}, r.ngay?fmtDate(r.ngay):'—'),
         el('td',{}, r.noiDung||'(chưa ghi)'),
-        el('td',{class: nghiBuoiNay?'badge-warn':(r.daHoc?'badge-ok':'')}, nghiBuoiNay?'Vắng':(r.daHoc?'Có mặt':'Chưa học'))
+        el('td',{class: nghiBuoiNay?'badge-warn':(r.daHoc?'badge-ok':'')}, nghiBuoiNay?'Vắng':(r.daHoc?'Có mặt':'Chưa học')),
+        el('td',{},tailieu)
       ]));
     });
     bwrap.appendChild(btable);
@@ -644,35 +699,114 @@ ROUTES.lop = function(){
 
   const cfgLop = state.config.classes[state.currentLop] || {};
   const teacherPhone = state.config.teacherPhone || '';
-  if(cfgLop.truongNhomName || cfgLop.truongNhomPhone || teacherPhone){
-    const parts = [];
-    if(cfgLop.truongNhomName || cfgLop.truongNhomPhone){
-      parts.push('👤 Trưởng nhóm: '+(cfgLop.truongNhomName||'—')+(cfgLop.truongNhomPhone?' — ĐT: '+cfgLop.truongNhomPhone:''));
-    }
-    if(teacherPhone) parts.push('☎ Liên hệ thầy Hạ Tuấn Anh: '+teacherPhone);
-    app.appendChild(el('div',{class:'muted-note',style:'margin:-10px 0 16px;padding:10px 14px;background:#fff;border:1px solid var(--line);border-radius:8px;'}, parts.join('   •   ')));
+
+  // ---- Ảnh đại diện + thông tin liên hệ ----
+  const profileRow = el('div',{style:'display:flex;align-items:center;gap:14px;margin:-10px 0 16px;padding:10px 14px;background:#fff;border:1px solid var(--line);border-radius:8px;flex-wrap:wrap;'});
+  const avatarWrap = el('div',{style:'position:relative;width:52px;height:52px;flex-shrink:0;'});
+  if(cfgLop.truongNhomAvatar){
+    avatarWrap.appendChild(el('img',{src:cfgLop.truongNhomAvatar,style:'width:52px;height:52px;border-radius:50%;object-fit:cover;border:1px solid var(--line);'}));
+  } else {
+    avatarWrap.appendChild(el('div',{style:'width:52px;height:52px;border-radius:50%;background:var(--teal);color:#fff;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;'}, (cfgLop.truongNhomName||state.currentLop).trim().charAt(0).toUpperCase()));
   }
+  const avatarFileInp = el('input',{type:'file',accept:'image/*',style:'display:none;'});
+  const avatarStatus = el('span',{class:'muted-note',style:'margin:0;'},'');
+  avatarFileInp.addEventListener('change', async ()=>{
+    const file = avatarFileInp.files[0];
+    if(!file) return;
+    avatarStatus.textContent = 'Đang tải ảnh lên...';
+    const dataUrl = await compressImageFile(file, 300, 0.8);
+    const url = await uploadImageToServer(dataUrl, 'avatar_'+state.currentLop+'_'+Date.now()+'.jpg');
+    if(!url){ avatarStatus.textContent = 'Tải ảnh thất bại, thử lại.'; return; }
+    await updateClassConfig(state.currentLop, c=>{ c.truongNhomAvatar = url; });
+    avatarStatus.textContent = '';
+    render();
+  });
+  const avatarBtn = el('button',{class:'icon-btn',title:'Đổi ảnh đại diện',style:'position:absolute;bottom:-2px;right:-2px;background:var(--orange);color:#fff;border-radius:50%;width:20px;height:20px;font-size:11px;',onclick:()=>avatarFileInp.click()},'✎');
+  avatarWrap.appendChild(avatarBtn);
+  avatarWrap.appendChild(avatarFileInp);
+  profileRow.appendChild(avatarWrap);
+
+  const parts = [];
+  if(cfgLop.truongNhomName || cfgLop.truongNhomPhone){
+    parts.push('👤 Trưởng nhóm: '+(cfgLop.truongNhomName||'—')+(cfgLop.truongNhomPhone?' — ĐT: '+cfgLop.truongNhomPhone:''));
+  }
+  if(teacherPhone) parts.push('☎ Liên hệ thầy Hạ Tuấn Anh: '+teacherPhone);
+  const textCol = el('div',{style:'flex:1;min-width:200px;'});
+  if(parts.length) textCol.appendChild(el('div',{class:'muted-note',style:'margin:0;'}, parts.join('   •   ')));
+  textCol.appendChild(avatarStatus);
+  profileRow.appendChild(textCol);
+  app.appendChild(profileRow);
 
   const tabs = el('div',{class:'tabs'},[
     el('div',{class:'tab'+(state.activeTab==='buoi'?' active':''),onclick:()=>{state.activeTab='buoi';render();}},'📘 Nội dung buổi học'),
-    el('div',{class:'tab'+(state.activeTab==='taichinh'?' active':''),onclick:()=>{state.activeTab='taichinh';render();}},'💰 Tài chính')
+    el('div',{class:'tab'+(state.activeTab==='taichinh'?' active':''),onclick:()=>{state.activeTab='taichinh';render();}},'💰 Tài chính'),
+    el('div',{class:'tab'+(state.activeTab==='danhsach'?' active':''),onclick:()=>{state.activeTab='danhsach';render();}},'👥 Danh sách lớp')
   ]);
   app.appendChild(tabs);
 
-  const monthRow = el('div',{class:'month-row'});
-  MONTHS.forEach(m=>{
-    monthRow.appendChild(el('div',{
-      class:'month-pill'+(state.currentMonth===m.key?' active':''),
-      onclick:()=>{state.currentMonth=m.key;render();}
-    }, m.label));
-  });
-  app.appendChild(monthRow);
+  if(state.activeTab!=='danhsach'){
+    const monthRow = el('div',{class:'month-row'});
+    MONTHS.forEach(m=>{
+      monthRow.appendChild(el('div',{
+        class:'month-pill'+(state.currentMonth===m.key?' active':''),
+        onclick:()=>{state.currentMonth=m.key;render();}
+      }, m.label));
+    });
+    app.appendChild(monthRow);
+  }
 
   if(state.activeTab==='buoi') app.appendChild(buoiHocCard());
-  else app.appendChild(taiChinhCard());
+  else if(state.activeTab==='taichinh') app.appendChild(taiChinhCard());
+  else app.appendChild(danhSachLopCard());
 
   root.appendChild(app);
 };
+
+// ---- Danh sách lớp: trưởng nhóm tự thêm/bớt bạn học (không sửa SĐT phụ huynh/ngày sinh — chỉ admin làm) ----
+function danhSachLopCard(){
+  const lop = state.currentLop;
+  const cfgLop = state.config.classes[lop] || {students:[]};
+  const students = cfgLop.students || [];
+
+  const card = el('div',{class:'card'});
+  card.appendChild(el('h2',{},[state.currentLop, el('span',{class:'tag'}, students.length+' bạn')]));
+
+  const wrap = el('div',{class:'table-wrap'});
+  const table = el('table');
+  table.appendChild(el('tr',{},[el('th',{},'ID'),el('th',{},'Họ và tên'),el('th',{},'')]));
+  students.forEach(s=>{
+    const delBtn = el('button',{class:'icon-btn',title:'Bỏ khỏi lớp',onclick: async ()=>{
+      if(!confirm('Bỏ bạn "'+s.name+'" khỏi danh sách lớp? (Dữ liệu buổi học/tài chính cũ của bạn này vẫn được giữ lại, chỉ ẩn khỏi danh sách hiện tại.)')) return;
+      await updateClassConfig(lop, c=>{ c.students = (c.students||[]).filter(x=>x.id!==s.id); });
+      render();
+    }},'✕');
+    table.appendChild(el('tr',{},[
+      el('td',{},s.id||'—'), el('td',{},s.name), el('td',{},delBtn)
+    ]));
+  });
+  wrap.appendChild(table);
+  if(students.length===0) wrap.appendChild(el('div',{class:'empty'},'Lớp chưa có bạn nào.'));
+  card.appendChild(wrap);
+
+  const addRow = el('div',{style:'display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;'});
+  const nameInp = el('input',{type:'text',placeholder:'Họ và tên bạn mới',style:'flex:1;min-width:200px;'});
+  const addMsg = el('span',{class:'muted-note'},'');
+  const addBtn = el('button',{class:'btn btn-teal',onclick: async ()=>{
+    const name = nameInp.value.trim();
+    if(!name){ addMsg.textContent='Nhập tên trước đã.'; return; }
+    addBtn.disabled = true; addMsg.textContent = 'Đang lưu...';
+    await updateClassConfig(lop, c=>{
+      c.students = normalizeStudents((c.students||[]).concat([{id:null, name, phone:'', birthdate:''}]), lop);
+    });
+    nameInp.value=''; addMsg.textContent='';
+    render();
+  }},'+ Thêm bạn');
+  addRow.appendChild(nameInp); addRow.appendChild(addBtn); addRow.appendChild(addMsg);
+  card.appendChild(addRow);
+  card.appendChild(el('div',{class:'muted-note',style:'margin-top:10px;'},'SĐT phụ huynh và ngày sinh chỉ thầy chỉnh được (trong Cài đặt lớp) để tránh nhầm lẫn thông tin liên hệ.'));
+
+  return card;
+}
 
 function buoiHocCard(){
   const lop = state.currentLop, mk = state.currentMonth;
@@ -688,10 +822,11 @@ function buoiHocCard(){
   const table = el('table');
   table.appendChild(el('tr',{},[
     el('th',{},'STT'), el('th',{},'Ngày học'), el('th',{},'Nội dung buổi học'),
-    el('th',{},'Đã học?'), el('th',{},'Link tài liệu'), el('th',{},'Điểm danh'), el('th',{},'')
+    el('th',{},'Đã học?'), el('th',{},'Link tài liệu'), el('th',{},'Ảnh bài giảng'), el('th',{},'Điểm danh'), el('th',{},'')
   ]));
 
   rows.forEach((r,i)=>{
+    if(!r.anh) r.anh = [];
     const tr = el('tr');
     tr.appendChild(el('td',{},String(i+1)));
     const dateInp = el('input',{type:'date',value:r.ngay||''});
@@ -712,6 +847,13 @@ function buoiHocCard(){
     linkInp.addEventListener('input', ()=>{ r.link=linkInp.value; });
     linkInp.addEventListener('blur', persistSessions);
     tr.appendChild(el('td',{},linkInp));
+
+    const anhBtn = el('button',{
+      class:'btn '+(r.anh.length>0 ? 'btn-outline':'btn-teal'),
+      style:'white-space:nowrap;font-size:12.5px;padding:6px 10px;',
+      onclick:()=>openPhotoModal(r)
+    }, r.anh.length>0 ? ('📷 '+r.anh.length+' ảnh') : '📷 Chụp bài');
+    tr.appendChild(el('td',{},anhBtn));
 
     const vangList = state.attendance[r.id] || [];
     const diemDanhBtn = el('button',{
@@ -756,6 +898,85 @@ async function saveSessionsNow(){
 }
 
 // ---- Điểm danh theo buổi: tích chọn = học sinh VẮNG (mặc định cả lớp có mặt) ----
+// ---- Ảnh bài giảng theo buổi: chụp/tải nhiều ảnh, hiện cho học sinh nghỉ học xem lại ----
+function openPhotoModal(sessionRow){
+  state.photoModal = {sessionId: sessionRow.id, ngay: sessionRow.ngay, noiDung: sessionRow.noiDung};
+  renderPhotoModal();
+}
+function closePhotoModal(){
+  state.photoModal = null;
+  const n = document.getElementById('photo-modal-root');
+  if(n) n.remove();
+}
+function findSessionById(sid){
+  for(const mk in state.sessions){
+    const r = (state.sessions[mk]||[]).find(x=>x.id===sid);
+    if(r) return r;
+  }
+  return null;
+}
+function renderPhotoModal(){
+  const old = document.getElementById('photo-modal-root');
+  if(old) old.remove();
+  if(!state.photoModal) return;
+  const d = state.photoModal;
+  const r = findSessionById(d.sessionId);
+  if(!r) return;
+  if(!r.anh) r.anh = [];
+
+  const overlay = el('div',{class:'modal-overlay',id:'photo-modal-root',onclick:(e)=>{ if(e.target.id==='photo-modal-root') closePhotoModal(); }});
+  const box = el('div',{class:'receipt',style:'width:460px;'});
+  box.appendChild(el('div',{class:'receipt-head'},[
+    el('h3',{},'Ảnh bài giảng'+(d.ngay?' — '+fmtDate(d.ngay):'')),
+    el('div',{class:'sub'}, d.noiDung || '(chưa ghi nội dung)')
+  ]));
+  const body = el('div',{class:'receipt-body',style:'max-height:55vh;overflow-y:auto;'});
+
+  const grid = el('div',{style:'display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:14px;'});
+  r.anh.forEach((url,idx)=>{
+    const cell = el('div',{style:'position:relative;'});
+    cell.appendChild(el('a',{href:url,target:'_blank'},[el('img',{src:url,style:'width:100%;height:80px;object-fit:cover;border-radius:6px;border:1px solid var(--line);'})]));
+    const rm = el('button',{class:'icon-btn',title:'Xoá ảnh',style:'position:absolute;top:2px;right:2px;background:#fff;border-radius:50%;',onclick:()=>{
+      r.anh.splice(idx,1);
+      persistSessions();
+      renderPhotoModal();
+    }},'✕');
+    cell.appendChild(rm);
+    grid.appendChild(cell);
+  });
+  if(r.anh.length>0) body.appendChild(grid);
+  else body.appendChild(el('div',{class:'empty'},'Chưa có ảnh nào cho buổi này.'));
+
+  const statusMsg = el('div',{class:'muted-note',style:'margin-bottom:8px;'},'');
+  body.appendChild(statusMsg);
+
+  const fileInp = el('input',{type:'file',accept:'image/*',multiple:true,style:'display:none;'});
+  fileInp.addEventListener('change', async ()=>{
+    const files = Array.from(fileInp.files);
+    if(files.length===0) return;
+    statusMsg.textContent = 'Đang tải '+files.length+' ảnh lên...';
+    for(let i=0;i<files.length;i++){
+      const dataUrl = await compressImageFile(files[i], 1200, 0.75);
+      const url = await uploadImageToServer(dataUrl, 'bai_'+d.sessionId+'_'+Date.now()+'_'+i+'.jpg');
+      if(url) r.anh.push(url);
+      statusMsg.textContent = 'Đã tải '+(i+1)+'/'+files.length+' ảnh...';
+    }
+    statusMsg.textContent = '';
+    persistSessions();
+    fileInp.value = '';
+    renderPhotoModal();
+  });
+  body.appendChild(el('button',{class:'btn btn-teal',onclick:()=>fileInp.click()},'+ Thêm ảnh (chọn 1 hoặc nhiều)'));
+  body.appendChild(fileInp);
+
+  box.appendChild(body);
+  box.appendChild(el('div',{class:'receipt-foot'},[
+    el('button',{class:'btn btn-primary',onclick:()=>{ closePhotoModal(); render(); }},'Xong')
+  ]));
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+}
+
 function openAttendance(sessionRow){
   state.attendanceModal = {sessionId: sessionRow.id, ngay: sessionRow.ngay, noiDung: sessionRow.noiDung};
   renderAttendanceModal();
@@ -1459,6 +1680,11 @@ function caiDatCard(){
   const truongNhomPhoneInp = el('input',{type:'text',value:cfg.truongNhomPhone||'',placeholder:'VD: 09xx xxx xxx'});
   form.appendChild(truongNhomPhoneInp);
 
+  if(cfg.truongNhomAvatar){
+    form.appendChild(el('label',{},'Ảnh đại diện (trưởng nhóm tự đổi ở màn hình của họ)'));
+    form.appendChild(el('img',{src:cfg.truongNhomAvatar,style:'width:56px;height:56px;border-radius:50%;object-fit:cover;border:1px solid var(--line);display:block;margin-bottom:10px;'}));
+  }
+
   form.appendChild(el('label',{},'Giá tiền / buổi (VNĐ)'));
   const feeInp = el('input',{type:'number',min:'0',step:'10000',value:cfg.giaTienBuoi||0});
   form.appendChild(feeInp);
@@ -1713,7 +1939,7 @@ function buildClassAOA(students, financeObj){
 
 function exportSessionsExcel(lop, sessionsObj, attendanceObj, students){
   if(typeof XLSX === 'undefined'){ alert('Không tải được thư viện xuất Excel. Kiểm tra kết nối mạng rồi thử lại.'); return; }
-  const header = ['Tháng','Ngày học','Nội dung buổi học','Đã học?','Link tài liệu','Số HS vắng','Danh sách vắng'];
+  const header = ['Tháng','Ngày học','Nội dung buổi học','Đã học?','Link tài liệu','Số ảnh bài giảng','Số HS vắng','Danh sách vắng'];
   const rows = [header];
   MONTHS.forEach(m=>{
     (sessionsObj[m.key]||[]).forEach(r=>{
@@ -1724,6 +1950,7 @@ function exportSessionsExcel(lop, sessionsObj, attendanceObj, students){
         r.noiDung || '',
         r.daHoc ? 'Đã học' : 'Chưa học',
         r.link || '',
+        (r.anh && r.anh.length) || 0,
         vang ? vang.length : '',
         vang ? vang.join(', ') : 'Chưa điểm danh'
       ]);
