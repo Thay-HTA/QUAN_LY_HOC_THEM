@@ -1697,9 +1697,60 @@ function caiDatCard(){
   // Bản sao làm việc (không sửa trực tiếp cfg.students cho tới khi bấm Lưu)
   const workingStudents = (cfg.students||[]).map(s=>({id:s.id, name:s.name, phone:s.phone||'', birthdate:s.birthdate||''}));
 
+  function normalizedStudentId(value){ return String(value||'').trim().toLowerCase(); }
+  function nextStudentId(){
+    const used = new Set();
+    Object.values(state.config.classes||{}).forEach(c=>(c.students||[]).forEach(s=>{ const k=normalizedStudentId(s.id); if(k) used.add(k); }));
+    workingStudents.forEach(s=>{ const k=normalizedStudentId(s.id); if(k) used.add(k); });
+    let seq=1, candidate='';
+    do{ candidate=lop+'-'+String(seq++).padStart(2,'0'); }while(used.has(normalizedStudentId(candidate)));
+    return candidate;
+  }
+  function studentIdConflicts(){
+    const messages = new Map();
+    const seen = new Map();
+    const otherClasses = new Map();
+    Object.entries(state.config.classes||{}).forEach(([classCode,classCfg])=>{
+      if(classCode===lop) return;
+      (classCfg.students||[]).forEach(student=>{
+        const key=normalizedStudentId(student.id);
+        if(key&&!otherClasses.has(key)) otherClasses.set(key,{classCode,student});
+      });
+    });
+    workingStudents.forEach((student,index)=>{
+      const key=normalizedStudentId(student.id);
+      if(!key){ messages.set(student,'ID/SBD không được để trống.'); return; }
+      if(seen.has(key)){
+        const first=seen.get(key);
+        messages.set(first.student,'Trùng với dòng '+(index+1)+' trong lớp này.');
+        messages.set(student,'Trùng với dòng '+(first.index+1)+' trong lớp này.');
+      }else seen.set(key,{student,index});
+      const old=otherClasses.get(key);
+      if(old) messages.set(student,'ID này đã thuộc '+(old.student.name||'một học sinh')+' — lớp '+old.classCode+'.');
+    });
+    return messages;
+  }
+  const studentIdBindings=[];
+  function refreshStudentIdWarnings(){
+    const conflicts=studentIdConflicts();
+    studentIdBindings.forEach(binding=>{
+      const message=conflicts.get(binding.student)||'';
+      binding.message.textContent=message;
+      binding.message.style.display=message?'block':'none';
+      binding.input.style.borderColor=message?'#c62828':'';
+      binding.input.setAttribute('aria-invalid',message?'true':'false');
+    });
+    return conflicts;
+  }
+
   function renderStuRow(s){
     const tr = el('tr');
-    tr.appendChild(el('td',{},s.id||'(mới)'));
+    const idCell=el('td');
+    const idInp=el('input',{type:'text',value:s.id||'',placeholder:'Nhập SBD/ID'});
+    const idMsg=el('div',{class:'muted-note',style:'display:none;color:#c62828;margin-top:3px;font-size:11px;'},'');
+    idInp.addEventListener('input',()=>{ s.id=idInp.value; refreshStudentIdWarnings(); });
+    idCell.appendChild(idInp); idCell.appendChild(idMsg); tr.appendChild(idCell);
+    studentIdBindings.push({student:s,input:idInp,message:idMsg});
     const nameInp = el('input',{type:'text',value:s.name||'',placeholder:'Họ và tên'});
     nameInp.addEventListener('input', ()=>{ s.name = nameInp.value; });
     tr.appendChild(el('td',{},nameInp));
@@ -1712,19 +1763,24 @@ function caiDatCard(){
     const delBtn = el('button',{class:'icon-btn',title:'Xoá',onclick:()=>{
       const idx = workingStudents.indexOf(s);
       if(idx>-1) workingStudents.splice(idx,1);
+      const bindingIdx=studentIdBindings.findIndex(x=>x.student===s);
+      if(bindingIdx>-1) studentIdBindings.splice(bindingIdx,1);
       tr.remove();
+      refreshStudentIdWarnings();
     }},'✕');
     tr.appendChild(el('td',{},delBtn));
     return tr;
   }
   workingStudents.forEach(s=> stuTable.appendChild(renderStuRow(s)));
+  refreshStudentIdWarnings();
   stuTableWrap.appendChild(stuTable);
   form.appendChild(stuTableWrap);
 
   form.appendChild(el('button',{class:'btn btn-outline',style:'margin-top:10px;',onclick:()=>{
-    const s = {id:null, name:'', phone:'', birthdate:''};
+    const s = {id:nextStudentId(), name:'', phone:'', birthdate:''};
     workingStudents.push(s);
     stuTable.appendChild(renderStuRow(s));
+    refreshStudentIdWarnings();
   }},'+ Thêm học sinh'));
 
   const importRow = el('div',{style:'display:flex;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap;'});
@@ -1743,7 +1799,7 @@ function caiDatCard(){
           if(!s.phone && row.phone) { s.phone = row.phone; updated++; }
           if(!s.birthdate && row.birthdate) { s.birthdate = row.birthdate; updated++; }
         } else {
-          const s = {id:null, name:row.name, phone:row.phone||'', birthdate:row.birthdate||''};
+          const s = {id:nextStudentId(), name:row.name, phone:row.phone||'', birthdate:row.birthdate||''};
           workingStudents.push(s);
           existingByName.set(key, s);
           added++;
@@ -1751,8 +1807,10 @@ function caiDatCard(){
       });
       // render lại toàn bộ bảng cho đơn giản, chắc chắn đúng dữ liệu
       stuTable.innerHTML='';
+      studentIdBindings.length=0;
       stuTable.appendChild(el('tr',{},[el('th',{},'ID'),el('th',{},'Họ và tên'),el('th',{},'Ngày sinh'),el('th',{},'SĐT phụ huynh'),el('th',{},'')]));
       workingStudents.forEach(s=> stuTable.appendChild(renderStuRow(s)));
+      refreshStudentIdWarnings();
       importMsg.textContent = 'Đã đọc '+imported.length+' dòng — thêm mới '+added+', bổ sung SĐT/ngày sinh cho '+updated+' em đã có. Bấm "Lưu cài đặt lớp" để lưu.';
       fileInp.value = '';
     });
@@ -1762,17 +1820,24 @@ function caiDatCard(){
   importRow.appendChild(el('button',{class:'btn btn-outline',onclick:()=>downloadStudentTemplate(lop)},'📄 Tải mẫu Excel'));
   importRow.appendChild(importMsg);
   form.appendChild(importRow);
-  form.appendChild(el('div',{class:'muted-note'},'File Excel cần các cột: Họ và tên, Ngày sinh (dd/mm/yyyy), SĐT phụ huynh — dùng đúng mẫu để đọc chính xác nhất. Tên trùng với danh sách hiện có: chỉ bổ sung ngày sinh/SĐT còn thiếu, không tạo trùng. ID học sinh được hệ thống tự sinh sau khi lưu.'));
+  form.appendChild(el('div',{class:'muted-note'},'Có thể sửa trực tiếp cột ID thành SBD dùng ở hệ thống kiểm tra. ID phải duy nhất trên toàn bộ 12 lớp. Học sinh mới vẫn được gợi ý ID tự động và có thể sửa trước khi lưu.'));
 
   const saveMsg = el('span',{class:'save-msg',id:'save-msg-admin'},'Đã lưu');
   const btnRow = el('div',{class:'toolbar'});
   btnRow.appendChild(el('button',{class:'btn btn-primary',onclick: async ()=>{
+    const conflicts=refreshStudentIdWarnings();
+    if(conflicts.size){
+      const firstMessage=[...conflicts.values()][0];
+      alert('Chưa thể lưu danh sách: '+firstMessage+' Hãy sửa các ô ID đang tô đỏ.');
+      return;
+    }
     cfg.password = pwInp.value.trim();
     cfg.truongNhomName = truongNhomNameInp.value.trim();
     cfg.truongNhomPhone = truongNhomPhoneInp.value.trim();
     cfg.giaTienBuoi = Number(feeInp.value)||0;
-    cfg.students = normalizeStudents(workingStudents, lop);
-    await saveConfig(state.config);
+    cfg.students = normalizeStudents(workingStudents.map(s=>({...s,id:String(s.id||'').trim()})), lop);
+    const saved=await saveConfig(state.config);
+    if(!saved){ alert('Không lưu được cài đặt lớp. Vui lòng kiểm tra mạng và thử lại.'); return; }
     flashSave('save-msg-admin');
     render();
   }},'Lưu cài đặt lớp'));
